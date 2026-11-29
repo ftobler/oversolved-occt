@@ -248,6 +248,9 @@ class Binder:
         self.skipped: list[tuple[str, str]] = []
         self.handles: set[str] = set()  # targets to register as Handle_<T>
         self.words: set[str] = set()  # identifiers in bound signatures, for includes
+        # JS class name -> JS member names, as registered: the generated half of
+        # bound.json, which the consumer checks its usage against.
+        self.bound: dict[str, list[str]] = {}
 
     def type_problem(self, t: str) -> str | None:
         if C_STRING.match(t):
@@ -358,6 +361,7 @@ def bound_base(name: str, records: dict[str, Record]) -> str | None:
 def emit_record(rec: Record, b: Binder) -> tuple[list[str], str]:
     """The overload subclasses and the class_ registrations of one record."""
     structs: list[str] = []
+    members = b.bound.setdefault(rec.name, [])
     if rec.tag:
         structs.append(f"struct Bind_{rec.name} {{}};")
         lines = [f"class_<Bind_{rec.name}>(\"{rec.name}\")"]
@@ -372,11 +376,13 @@ def emit_record(rec: Record, b: Binder) -> tuple[list[str], str]:
     for fn in rec.methods:
         if b.usable(f"{rec.name}::{fn.js}", fn):
             lines.append(bind_method(rec.name, fn))
+            members.append(fn.js)
     # A manual member is not filtered: manual.cpp owns its signature, so no
     # type in it can be unbound, and skip.txt does not apply to it.
     for fn in MANUAL_MEMBERS.get(rec.name, []):
         b.accept(fn)
         lines.append(bind_method(rec.name, fn))
+        members.append(fn.js)
     lines[-1] += ";"
 
     # Constructor N is its own class; its constructor is written out, since an
@@ -390,6 +396,7 @@ def emit_record(rec: Record, b: Binder) -> tuple[list[str], str]:
         names = ", ".join(f"a{i}" for i in range(len(fn.params)))
         structs.append(f"struct {cls} : {rec.name} {{ {cls}({params}) : {rec.name}({names}) {{}} }};")
         lines.append(f"class_<{cls}, base<{rec.name}>>(\"{js}\"){bind_ctor(cls, fn)};")
+        b.bound[js] = []
     return structs, "\n".join(lines)
 
 
@@ -492,6 +499,9 @@ def main() -> None:
         s, reg = emit_handle(target)
         structs += s
         registrations.append(reg)
+        binder.bound[f"Handle_{target}"] = ["IsNull", "Nullify", "get"]
+        binder.bound[f"Handle_{target}_1"] = []
+        binder.bound[f"Handle_{target}_2"] = []
     for name, values in enums.items():
         registrations.append(f"enum_<{name}>(\"{name}\")"
                              + "".join(f"\n    .value(\"{v}\", {v})" for v in values) + ";")
@@ -523,6 +533,15 @@ def main() -> None:
            *[f"//   {r.removeprefix('unbound ')}: {n}" for r, n in unbound.most_common()]]
     opts.out.parent.mkdir(parents=True, exist_ok=True)
     opts.out.write_text("\n".join(out) + "\n")
+    # The same facts as the comment block above, as data: scripts/bound.mjs
+    # merges them with what the linked module registers into dist/bound.json.
+    opts.out.with_name("bindgen.json").write_text(json.dumps({
+        "classes": {k: sorted(v) for k, v in sorted(binder.bound.items())},
+        "enums": {k: list(v) for k, v in sorted(enums.items())},
+        "skipped": [{"member": k, "reason": r} for k, r in sorted(binder.skipped)],
+        "unbound_ranked": [{"type": r.removeprefix("unbound "), "members": n}
+                           for r, n in unbound.most_common()],
+    }, indent=1) + "\n")
     print(f"{len(records)} classes, {len(enums)} enums, {len(binder.handles)} handles, "
           f"{len(binder.skipped)} members skipped, {len(unbound)} unbound types -> {opts.out}")
 

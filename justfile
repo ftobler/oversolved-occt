@@ -113,6 +113,11 @@ bindings:
 # and grew occt.js by half. It runs before the manifest hashes occt.js, and
 # fails the link when its anchor is gone, so an emsdk bump cannot drop it.
 
+# bound.mjs writes bound.json, what the module registers plus bindgen.py's skip
+# record: Oversolved checks its kernel's usage against it in a unit test. It runs
+# after the glue patch (it instantiates the final occt.js) and before the
+# manifest, which hashes it like every other release file.
+
 # Compile the bindings and link them with the OCCT libraries into tmp/dist.
 # -I bindings makes manual.h visible to the generated file.
 link:
@@ -131,6 +136,7 @@ link:
         -o {{dist}}/occt.js
     cp {{occt_src}}/LICENSE_LGPL_21.txt {{occt_src}}/OCCT_LGPL_EXCEPTION.txt {{dist}}/
     python3 scripts/patch_glue.py {{dist}}/occt.js
+    node scripts/bound.mjs write {{dist}} tmp/build/bindgen.json
     {{em}} python3 scripts/manifest.py {{dist}} {{emsdk_version}}
 
 

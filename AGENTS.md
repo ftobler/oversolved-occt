@@ -14,6 +14,7 @@ says how to work on it.
 - `bindings/oversolved_mesh.cpp` - Oversolved's bulk mesh and face facts readers, free-standing classes with their own binding block
 - `scripts/pin.py` - fetch and verify the pinned source, or re-pin
 - `scripts/bindgen.py` - classes.txt + clang JSON AST -> embind source
+- `scripts/bound.mjs` - write and check `bound.json`, what the module binds (the consumer's contract)
 - `scripts/manifest.py`, `scripts/smoke.mjs` - describe and check the artifact
 - `justfile` - every step; CI calls the same recipes
 
@@ -38,6 +39,8 @@ version) rebuilds OCCT, in CI too: its cache key covers exactly those inputs.
   generator skips it with a reason, and `just smoke` fails if one slips through.
 - Only main releases, by tag `occt-<pinned version>-r<n>`. Do not weaken the tag
   checks in the workflow.
+- `bound.json` is read from the linked module, never written by hand or from
+  the generator alone; smoke fails when it disagrees with the module.
 - Generated files (`tmp/build/bindings.cpp`) are never edited. Fix the
   generator, `classes.txt`, `manual.cpp` or `manual.h`.
 - A member the AST cannot supply is written by hand: declared in `manual.h`,
