@@ -52,6 +52,7 @@ are left out.
 - `occt.js`: an ES module whose default export instantiates the module (`await occt()`)
 - `occt.wasm`
 - `LICENSE_LGPL_21.txt`, `OCCT_LGPL_EXCEPTION.txt`: OCCT's license, copied from the source archive
+- `bound.json`: what the module binds, the consumer's contract (see [bound.json](#boundjson))
 - `manifest.json`: the pin, the `emcc` version that built it, this repo's build commit and the sha256 of each file
 
 `just smoke` runs a boolean, a fillet over two fused cylinders, a STEP round
@@ -147,6 +148,49 @@ Embind allows one registration per class, so those are implemented in
 `MANUAL_MEMBERS` in `scripts/bindgen.py` registers each on the generated class.
 `HashCode` keeps the 7.7 contract: a value in `[1, upperBound]` computed from
 the TShape and the location.
+
+### bound.json
+
+`just link` writes `tmp/dist/bound.json` with
+[`scripts/bound.mjs`](scripts/bound.mjs), after the glue patch and before the
+manifest, so it is a hashed release file like `occt.js`. It is read from the
+instantiated module, so it covers the generated bindings and the hand-written
+blocks alike:
+
+```json
+{
+ "classes": { "gp_Pnt": { "source": "generated", "members": ["Distance", "..."] },
+              "OversolvedMesh": { "source": "manual", "members": ["MeshShape", "..."] } },
+ "enums": { "TopAbs_ShapeEnum": ["TopAbs_COMPOUND", "..."] },
+ "skipped": [ { "member": "Class::Method_2", "reason": "unbound Foo" } ],
+ "unbound_ranked": [ { "type": "Foo", "members": 7 } ]
+}
+```
+
+`members` are a class's own static and prototype members; inherited ones are
+listed on the base. A constructor overload class (`gp_Pnt_3`) is its own entry.
+`skipped` and `unbound_ranked` are `bindgen.py`'s record (also the comment
+block at the end of `bindings.cpp`), written as `tmp/build/bindgen.json`; the
+link fails when that record names a class or member the module does not
+register. `just smoke` re-reads the module and fails when `bound.json`
+disagrees with it, lists a skipped member as bound, or is missing from the
+manifest.
+
+Oversolved checks the OCCT symbols its kernel uses against the pinned
+release's `bound.json` in a plain unit test, so a class this build does not
+bind fails there by name, before any WASM suite runs.
+
+### Capability bump
+
+A class Oversolved needs that the release does not bind:
+
+1. On a branch here, add it to `bindings/classes.txt` (or write a helper in
+   `bindings/oversolved_*.cpp` with a smoke case). `just bindings link smoke`
+   is enough unless a new toolkit is needed.
+2. Read `skipped` / `unbound_ranked` in `tmp/dist/bound.json`: a wanted member
+   that is still skipped names the type to list next.
+3. Merge to `main` and tag `occt-<version>-r<n+1>`. Oversolved then repins
+   (`node scripts/occProvision.mjs repin <tag>`).
 
 ### Bulk readers
 

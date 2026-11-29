@@ -10,9 +10,11 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { checkBound, registeredSurface } from './bound.mjs'
 
 const dist = path.resolve(process.argv[2] ?? 'tmp/dist')
 const { default: occt } = await import(pathToFileURL(path.join(dist, 'occt.js')).href)
@@ -580,6 +582,29 @@ const timings = Array.from({ length: TIMING_RUNS }, () =>
 console.log(`instantiate: ${median(timings.map(([, run]) => run)).toFixed(0)} ms median of ${TIMING_RUNS}`
   + ` (import ${median(timings.map(([load]) => load)).toFixed(0)} ms), runs `
   + timings.map(([, run]) => run.toFixed(0)).join(', '))
+
+// ─── bound.json ───
+
+// The consumer's contract: bound.json must describe this module exactly and be
+// a hashed release file, or the consumer's fast check would vouch for a binding
+// the binary lacks (or ask for a bump it does not need).
+const bound = JSON.parse(readFileSync(path.join(dist, 'bound.json'), 'utf8'))
+const boundProblems = checkBound(registeredSurface(oc), bound)
+assert.deepEqual(boundProblems, [], `bound.json disagrees with the module:\n  ${boundProblems.join('\n  ')}`)
+const manifest = JSON.parse(readFileSync(path.join(dist, 'manifest.json'), 'utf8'))
+assert.equal(manifest.files['bound.json'],
+  createHash('sha256').update(readFileSync(path.join(dist, 'bound.json'))).digest('hex'),
+  'bound.json is a manifest file with its sha256')
+for (const helper of ['OversolvedMesh', 'OversolvedFaceFacts', 'OversolvedStepCaf']) {
+  assert.equal(bound.classes[helper]?.source, 'manual', `${helper} is listed as a manual class`)
+}
+// A doctored copy naming a class the module lacks must be refused, so the
+// agreement check above cannot pass vacuously.
+const doctored = { ...bound, classes: { ...bound.classes, NoSuch_Class: { source: 'generated', members: [] } } }
+assert.ok(checkBound(registeredSurface(oc), doctored).some((p) => p.includes('NoSuch_Class')),
+  'a bound.json naming an unregistered class is refused')
+console.log(`bound.json: ${Object.keys(bound.classes).length} classes, ${Object.keys(bound.enums).length} enums,`
+  + ` ${bound.skipped.length} skipped members, agrees with the module`)
 
 // ─── probe ───
 
