@@ -12,6 +12,7 @@ says how to work on it.
 - `bindings/manual.txt` - the C++ spellings manual.cpp binds, so the generator counts them as bound
 - `bindings/skip.txt` - optional; members to drop, by JS name, each with a `# reason`
 - `bindings/oversolved_mesh.cpp` - Oversolved's bulk mesh and face facts readers, free-standing classes with their own binding block
+- `bindings/oversolved_hlr.cpp` - Oversolved's hidden line removal helper: the source edge or face that `HLRBRep_HLRToShape` drops
 - `scripts/pin.py` - fetch and verify the pinned source, or re-pin
 - `scripts/bindgen.py` - classes.txt + clang JSON AST -> embind source
 - `scripts/bound.mjs` - write and check `bound.json`, what the module binds (the consumer's contract)

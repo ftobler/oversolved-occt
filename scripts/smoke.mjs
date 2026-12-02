@@ -546,6 +546,370 @@ assert.equal(fineBulk.nodes.length / 3, perCallNodes, 'fine mesh: same node coun
 console.log(`mesh timing: ${perCallNodes} nodes, ${fineBulk.triangles.length / 3} triangles, per-call ${perCallMs.toFixed(1)} ms, bulk ${bulkMs.toFixed(1)} ms`)
 
 
+// ─── hidden line removal (bindings/oversolved_hlr.cpp) ───
+
+// OversolvedHlr.Project returns one row per output piece with the input edge or
+// face it came from. These cases pin the contract the kernel reads: the frame,
+// the class bits, the curve encoding, and the source index against the edge and
+// face order the kernel itself walks (first occurrence, IsSame dedupe).
+const HLR_VISIBLE = 1
+const HLR_SHARP = 2
+const HLR_SMOOTH = 4
+const HLR_SEWN = 8
+const HLR_OUTLINE = 16
+const HLR_HIDDEN_PIECES = 1
+const HLR_SMOOTH_PIECES = 2
+const HLR_SEWN_PIECES = 4
+const HLR_OUTLINE_PIECES = 8
+
+const pnt = (x, y, z) => new oc.gp_Pnt_3(x, y, z)
+const dir = (x, y, z) => new oc.gp_Dir_5(x, y, z)
+
+// The kernel's canonical order: explorer visits, first occurrence, IsSame.
+function uniqueOf(shape, type) {
+  const seen = []
+  const walk = new oc.TopExp_Explorer_2(shape, type, oc.TopAbs_ShapeEnum.TopAbs_SHAPE)
+  for (; walk.More(); walk.Next()) {
+    if (!seen.some((other) => other.IsSame(walk.Current()))) seen.push(walk.Current())
+  }
+  walk.delete()
+  return seen
+}
+
+function curveKindOf(edge) {
+  const adaptor = new oc.BRepAdaptor_Curve_2(oc.TopoDS.Edge_1(edge))
+  const type = adaptor.GetType().value
+  adaptor.delete()
+  return type
+}
+
+function surfaceKindOf(face) {
+  const adaptor = new oc.BRepAdaptor_Surface_2(oc.TopoDS.Face_1(face), true)
+  const type = adaptor.GetType().value
+  adaptor.delete()
+  return type
+}
+
+function projectShapes(shapes, origin, toViewer, xDir, algo, flags, chordTol = 0.05) {
+  const list = new oc.TopTools_ListOfShape_1()
+  for (const shape of shapes) list.Append_1(shape)
+  const result = oc.OversolvedHlr.Project(list, pnt(...origin), dir(...toViewer), dir(...xDir), algo,
+    flags, chordTol, 0.3)
+  list.delete()
+  return result
+}
+
+function hlrRows(result) {
+  const out = []
+  for (let i = 0; i < result.segClass.length; i++) {
+    const start = result.segParamStart[i]
+    out.push({
+      cls: result.segClass[i],
+      shape: result.segShape[i],
+      kind: result.segSourceKind[i],
+      source: result.segSource[i],
+      curve: result.segCurve[i],
+      params: result.params.subarray(start, result.segParamStart[i + 1]),
+    })
+  }
+  out.ms = result.ms  // the call's wall time, for the case's timing line
+  return out
+}
+
+const hlrVisible = (row) => (row.cls & HLR_VISIBLE) !== 0
+
+// The length a row draws, as the consumer measures it.
+function rowLength(row) {
+  const p = row.params
+  if (row.curve === 0) return Math.hypot(p[2] - p[0], p[3] - p[1])
+  if (row.curve === 1) return p[2] * Math.abs(p[4] - p[3])
+  if (row.curve === 3) {
+    let total = 0
+    for (let k = 1; k < p[0]; k++) total += Math.hypot(p[2 * k + 2] - p[2 * k], p[2 * k + 3] - p[2 * k + 1])
+    return total
+  }
+  // ellipse: sample the contract's parameterisation
+  const [cx, cy, a, b, rot, t0, t1] = p
+  const at = (t) => [cx + a * Math.cos(t) * Math.cos(rot) - b * Math.sin(t) * Math.sin(rot),
+    cy + a * Math.cos(t) * Math.sin(rot) + b * Math.sin(t) * Math.cos(rot)]
+  let total = 0
+  let previous = at(t0)
+  for (let k = 1; k <= 200; k++) {
+    const next = at(t0 + ((t1 - t0) * k) / 200)
+    total += Math.hypot(next[0] - previous[0], next[1] - previous[1])
+    previous = next
+  }
+  return total
+}
+
+const lengthOf = (rows) => rows.reduce((sum, row) => sum + rowLength(row), 0)
+
+function linearLength(shape) {
+  if (shape.IsNull()) return 0
+  const props = new oc.GProp_GProps_1()
+  oc.BRepGProp.LinearProperties(shape, props, false, false)
+  const mass = props.Mass()
+  props.delete()
+  return mass
+}
+
+// A 10 mm box from the front: four visible sharp edges of the 10 x 10 square,
+// every source a real edge of the box.
+{
+  const box = new oc.BRepPrimAPI_MakeBox_2(10, 10, 10).Shape()
+  const edges = uniqueOf(box, oc.TopAbs_ShapeEnum.TopAbs_EDGE)
+  assert.equal(edges.length, 12, 'a 10 mm box has 12 edges')
+
+  const front = hlrRows(projectShapes([box], [0, 0, 0], [0, 0, 1], [1, 0, 0], 0, 0))
+  assert.equal(front.length, 4, 'the front of a box is four pieces')
+  for (const row of front) {
+    assert.ok(row.cls === (HLR_VISIBLE | HLR_SHARP), `box front piece is visible sharp, not ${row.cls}`)
+    assert.equal(row.kind, 0, 'a box edge is a real edge, not an outline')
+    assert.equal(row.shape, 0, 'the box is shape 0')
+    assert.equal(row.curve, 0, 'a projected box edge is a line')
+    assert.ok(row.source >= 0 && row.source < edges.length, `source ${row.source} is a box edge index`)
+  }
+  const frontLength = lengthOf(front)
+  assert.ok(Math.abs(frontLength - 40) < 1e-9, `the square is 40 mm around, not ${frontLength}`)
+  const corners = new Set()
+  for (const row of front) {
+    corners.add(`${row.params[0].toFixed(9)},${row.params[1].toFixed(9)}`)
+    corners.add(`${row.params[2].toFixed(9)},${row.params[3].toFixed(9)}`)
+  }
+  assert.equal(corners.size, 4, 'the four pieces form one square')
+
+  // With hidden pieces on, the four back edges come back hidden and land on the
+  // same four lines as the front ones.
+  const all = hlrRows(projectShapes([box], [0, 0, 0], [0, 0, 1], [1, 0, 0], 0, HLR_HIDDEN_PIECES))
+  assert.equal(all.length, 8, 'four front and four back edges')
+  const visible = all.filter(hlrVisible)
+  const hidden = all.filter((row) => !hlrVisible(row))
+  assert.equal(visible.length, 4, 'four visible pieces')
+  assert.equal(hidden.length, 4, 'four hidden pieces')
+  const lineKey = (row) => [row.params[0], row.params[1], row.params[2], row.params[3]]
+    .map((v) => v.toFixed(9)).sort().join(',')
+  const visibleLines = new Set(visible.map(lineKey))
+  for (const row of hidden) {
+    assert.ok(visibleLines.has(lineKey(row)), 'a hidden back edge lands on its front edge')
+    assert.equal(row.cls, HLR_SHARP, 'a hidden back edge is hidden sharp')
+    assert.equal(row.kind, 0, 'a back edge is a real edge')
+  }
+  assert.equal(new Set(hidden.map((row) => row.source)).size, 4, 'four distinct back edges')
+  box.delete()
+  console.log(`hlr box: 4 visible sharp edges, 40 mm, 4 hidden edges on the same lines (${all.ms.toFixed(1)} ms)`)
+}
+
+// A plate with a through hole along Z. Down its own axis a hole has no
+// silhouette (the whole wall is seen edge-on, so OCCT's contour is empty), so
+// the top view can only show the two rim circles as edges. The side view is the
+// one that yields the wall's hidden silhouette lines, from the face, not an edge.
+{
+  const plate = new oc.BRepPrimAPI_MakeBox_2(20, 20, 10).Shape()
+  // The seam at 45 degrees keeps it off the silhouette, so both silhouette
+  // lines are internal outlines rather than the seam edge.
+  const drill = new oc.BRepPrimAPI_MakeCylinder_3(new oc.gp_Ax2_2(pnt(10, 10, -1), dir(0, 0, 1), dir(1, 1, 0)), 3, 12)
+  const progressRange = new oc.Message_ProgressRange_1()
+  const holed = new oc.BRepAlgoAPI_Cut_3(plate, drill.Shape(), progressRange).Shape()
+  progressRange.delete()
+
+  const faces = uniqueOf(holed, oc.TopAbs_ShapeEnum.TopAbs_FACE)
+  const wall = faces.findIndex((face) => surfaceKindOf(face) === oc.GeomAbs_SurfaceType.GeomAbs_Cylinder.value)
+  assert.ok(wall > 0, `the hole has a cylindrical face, at ${wall}`)
+
+  const top = hlrRows(projectShapes([holed], [0, 0, 0], [0, 0, 1], [1, 0, 0], 0,
+    HLR_HIDDEN_PIECES | HLR_OUTLINE_PIECES))
+  assert.equal(top.filter((row) => row.kind === 1).length, 0,
+    'down its axis a hole has no silhouette, only its two rims')
+  const rims = top.filter((row) => row.curve === 1)
+  assert.equal(rims.length, 2, 'the top and bottom rim circles')
+  const visibleRim = rims.filter(hlrVisible)
+  const hiddenRim = rims.filter((row) => !hlrVisible(row))
+  assert.equal(visibleRim.length, 1, 'the near rim is visible')
+  assert.equal(hiddenRim.length, 1, 'the far rim is hidden')
+  for (const rim of rims) {
+    assert.equal(rim.kind, 0, 'a rim is a real edge')
+    assert.equal(rim.cls & HLR_SHARP, HLR_SHARP, 'a rim is a sharp edge')
+    assert.ok(Math.abs(rim.params[2] - 3) < 1e-9, `the rim radius is 3, not ${rim.params[2]}`)
+    assert.ok(Math.abs(rim.params[0] - 10) < 1e-9 && Math.abs(rim.params[1] - 10) < 1e-9,
+      'the rim is centred on the hole')
+    assert.ok(rim.source >= 0 && rim.source < uniqueOf(holed, oc.TopAbs_ShapeEnum.TopAbs_EDGE).length,
+      'a rim source is an edge index')
+  }
+  assert.notEqual(visibleRim[0].source, hiddenRim[0].source, 'the two rims are two edges')
+
+  // The side view: two hidden silhouette lines, both from the wall's face.
+  const side = hlrRows(projectShapes([holed], [0, 0, 10], [0, -1, 0], [1, 0, 0], 0,
+    HLR_HIDDEN_PIECES | HLR_OUTLINE_PIECES))
+  const silhouettes = side.filter((row) => row.kind === 1)
+  assert.equal(silhouettes.length, 2, 'the hole wall has two silhouette lines')
+  for (const row of silhouettes) {
+    assert.equal(row.cls, HLR_OUTLINE, 'the silhouette is a hidden outline')
+    assert.equal(row.source, wall, 'the silhouette names the cylindrical face')
+    assert.equal(row.curve, 0, 'a cylinder silhouette is a line')
+  }
+  const xs = silhouettes.flatMap((row) => [row.params[0], row.params[2]]).sort((a, b) => a - b)
+  assert.deepEqual(xs.map((x) => Number(x.toFixed(9))), [7, 7, 13, 13], 'the silhouettes sit at the hole walls')
+  console.log(`hlr hole: rims as edges, 2 hidden silhouettes from face ${wall}`
+    + ` (${top.ms.toFixed(1)} + ${side.ms.toFixed(1)} ms)`)
+}
+
+// A cylinder r5 h20 on Y, from the front: the side silhouettes, the cap circles
+// seen edge-on, and the seam, each naming its own source.
+{
+  const cylinder = new oc.BRepPrimAPI_MakeCylinder_3(
+    new oc.gp_Ax2_2(pnt(0, 0, 0), dir(0, 1, 0), dir(1, 0, 1)), 5, 20).Shape()
+  const edges = uniqueOf(cylinder, oc.TopAbs_ShapeEnum.TopAbs_EDGE)
+  assert.equal(edges.length, 3, 'the cylinder has two cap circles and a seam')
+  const capEdges = edges.map((edge, i) => [i, curveKindOf(edge)])
+    .filter(([, kind]) => kind === oc.GeomAbs_CurveType.GeomAbs_Circle.value).map(([i]) => i)
+  const seamEdges = edges.map((edge, i) => [i, curveKindOf(edge)])
+    .filter(([, kind]) => kind === oc.GeomAbs_CurveType.GeomAbs_Line.value).map(([i]) => i)
+  assert.equal(capEdges.length, 2, 'two cap circles')
+  assert.equal(seamEdges.length, 1, 'one seam line')
+  const lateral = uniqueOf(cylinder, oc.TopAbs_ShapeEnum.TopAbs_FACE)
+    .findIndex((face) => surfaceKindOf(face) === oc.GeomAbs_SurfaceType.GeomAbs_Cylinder.value)
+  assert.equal(lateral, 0, 'the lateral face comes first')
+
+  const rows = hlrRows(projectShapes([cylinder], [0, 0, 0], [0, 0, 1], [1, 0, 0], 0,
+    HLR_HIDDEN_PIECES | HLR_SMOOTH_PIECES | HLR_SEWN_PIECES | HLR_OUTLINE_PIECES))
+  assert.ok(rows.every((row) => (row.cls & HLR_SMOOTH) === 0), 'the cylinder has no G1 edge')
+  const outlines = rows.filter((row) => row.kind === 1)
+  assert.equal(outlines.length, 2, 'the lateral face has two silhouette lines')
+  for (const row of outlines) {
+    assert.equal(row.cls, HLR_VISIBLE | HLR_OUTLINE, 'a cylinder silhouette is a visible outline')
+    assert.equal(row.source, lateral, 'the silhouette names the lateral face')
+    assert.equal(row.curve, 0, 'a cylinder silhouette is a line')
+    assert.ok(Math.abs(Math.abs(row.params[0]) - 5) < 1e-9, 'the silhouette is at radius 5')
+    assert.ok(Math.abs(row.params[1]) < 1e-9 && Math.abs(row.params[3] - 20) < 1e-9, 'it spans the height')
+  }
+  const caps = rows.filter((row) => row.kind === 0 && capEdges.includes(row.source))
+  assert.equal(caps.length, 6, 'each cap circle is split into visible and hidden pieces')
+  for (const row of caps) {
+    assert.equal(row.curve, 0, 'a cap circle seen edge-on is a line')
+    assert.equal(row.cls & HLR_SHARP, HLR_SHARP, 'a cap circle is a sharp edge')
+  }
+  assert.equal(caps.filter(hlrVisible).length, 4, 'four visible cap pieces')
+  assert.ok(Math.abs(lengthOf(caps.filter(hlrVisible)) - 20) < 1e-9, 'both caps span 10 mm each')
+  assert.ok(Math.abs(lengthOf(caps.filter((row) => !hlrVisible(row))) - 20) < 1e-9, 'the far half is hidden')
+  const seam = rows.filter((row) => row.cls & HLR_SEWN)
+  assert.equal(seam.length, 1, 'the seam is one sewn piece')
+  assert.equal(seam[0].source, seamEdges[0], 'the seam names its own edge')
+  assert.equal(seam[0].cls, HLR_VISIBLE | HLR_SEWN, 'the seam is visible and sewn')
+  cylinder.delete()
+  console.log(`hlr cylinder: 2 outlines from face ${lateral}, caps on edges ${capEdges}, seam on ${seamEdges[0]}`
+    + ` (${rows.ms.toFixed(1)} ms)`)
+}
+
+// A sphere: one outline circle, from the only face.
+{
+  const sphere = new oc.BRepPrimAPI_MakeSphere_1(5).Shape()
+  assert.equal(uniqueOf(sphere, oc.TopAbs_ShapeEnum.TopAbs_FACE).length, 1, 'a sphere is one face')
+  const rows = hlrRows(projectShapes([sphere], [0, 0, 0], [0, 0, 1], [1, 0, 0], 0, HLR_OUTLINE_PIECES))
+  assert.equal(rows.length, 1, 'a sphere projects to one circle')
+  const row = rows[0]
+  assert.equal(row.cls, HLR_VISIBLE | HLR_OUTLINE, 'the sphere outline is a visible outline')
+  assert.equal(row.kind, 1, 'the sphere outline names its face')
+  assert.equal(row.source, 0, 'the sphere has one face')
+  assert.equal(row.curve, 1, 'the sphere outline is a circle')
+  assert.ok(Math.abs(row.params[2] - 5) < 1e-9, 'the outline radius is the sphere radius')
+  assert.ok(Math.abs(row.params[0]) < 1e-9 && Math.abs(row.params[1]) < 1e-9, 'centred on the sphere')
+  assert.ok(Math.abs(Math.abs(row.params[4] - row.params[3]) - 2 * Math.PI) < 1e-9, 'a full circle')
+  sphere.delete()
+  console.log(`hlr sphere: one outline circle from its face (${rows.ms.toFixed(1)} ms)`)
+}
+
+// Two boxes in one call: each row carries its own shape and its own edge index.
+{
+  const first = new oc.BRepPrimAPI_MakeBox_2(10, 10, 10).Shape()
+  const second = new oc.BRepPrimAPI_MakeBox_3(pnt(20, 0, 0), 10, 10, 10).Shape()
+  const rows = hlrRows(projectShapes([first, second], [0, 0, 0], [0, 0, 1], [1, 0, 0], 0, 0))
+  assert.equal(rows.length, 8, 'two boxes give two squares')
+  for (const shape of [0, 1]) {
+    const mine = rows.filter((row) => row.shape === shape)
+    assert.equal(mine.length, 4, `shape ${shape} owns four pieces`)
+    assert.deepEqual(mine.map((row) => row.source).sort((a, b) => a - b), [1, 5, 9, 11],
+      `shape ${shape} indexes its own edge order`)
+    const xs = mine.flatMap((row) => [row.params[0], row.params[2]])
+    assert.ok(xs.every((x) => (shape === 0 ? x <= 10 : x >= 20)), `shape ${shape} keeps its own coordinates`)
+  }
+  first.delete()
+  second.delete()
+  console.log(`hlr two shapes: 4 pieces each, each indexing its own edge order (${rows.ms.toFixed(1)} ms)`)
+}
+
+// The two routes agree on what is visible on a cylinder.
+{
+  const cylinder = new oc.BRepPrimAPI_MakeCylinder_3(
+    new oc.gp_Ax2_2(pnt(0, 0, 0), dir(0, 1, 0), dir(1, 0, 1)), 5, 20).Shape()
+  const flags = HLR_SMOOTH_PIECES | HLR_SEWN_PIECES | HLR_OUTLINE_PIECES
+  const exact = hlrRows(projectShapes([cylinder], [0, 0, 0], [0, 0, 1], [1, 0, 0], 0, flags))
+  const poly = hlrRows(projectShapes([cylinder], [0, 0, 0], [0, 0, 1], [1, 0, 0], 1, flags, 0.02))
+  const exactLength = lengthOf(exact.filter(hlrVisible))
+  const polyLength = lengthOf(poly.filter(hlrVisible))
+  assert.ok(exactLength > 0, 'the cylinder has visible lines')
+  assert.ok(Math.abs(exactLength - polyLength) <= 1e-3 * exactLength,
+    `exact and polygonal visible length differ: ${exactLength} vs ${polyLength}`)
+  assert.ok(poly.every((row) => row.curve === 0 || row.curve === 3), 'the polygonal route emits segments')
+  cylinder.delete()
+  console.log(`hlr exact vs poly: ${exactLength.toFixed(3)} vs ${polyLength.toFixed(3)} mm visible`
+    + ` (exact ${exact.ms.toFixed(1)} ms, poly ${poly.ms.toFixed(1)} ms)`)
+}
+
+// The stock route, over the same data: the helper's visible and hidden lengths
+// must equal what HLRBRep_HLRToShape's compounds measure, or the classification
+// drifted from OCCT's own.
+{
+  const plate = new oc.BRepPrimAPI_MakeBox_2(20, 20, 10).Shape()
+  const drill = new oc.BRepPrimAPI_MakeCylinder_3(new oc.gp_Ax2_2(pnt(10, 10, -1), dir(0, 0, 1), dir(1, 1, 0)), 3, 12)
+  const progressRange = new oc.Message_ProgressRange_1()
+  const holed = new oc.BRepAlgoAPI_Cut_3(plate, drill.Shape(), progressRange).Shape()
+  progressRange.delete()
+
+  const algo = new oc.HLRBRep_Algo_1()
+  const projector = new oc.HLRAlgo_Projector_2(new oc.gp_Ax2_2(pnt(0, 0, 0), dir(0, 0, 1), dir(1, 0, 0)))
+  algo.Projector_1(projector)
+  algo.Add_2(holed, 0)
+  algo.Update()
+  algo.Hide_1()
+  // The handle carries the reference count, so it owns the lifetime: deleting
+  // the algo object as well would free it twice.
+  const algoHandle = new oc.Handle_HLRBRep_Algo_2(algo)
+  const toShape = new oc.HLRBRep_HLRToShape(algoHandle)
+
+  const reference = { visible: 0, hidden: 0 }
+  for (const type of [oc.HLRBRep_TypeOfResultingEdge.HLRBRep_Sharp,
+    oc.HLRBRep_TypeOfResultingEdge.HLRBRep_Rg1Line,
+    oc.HLRBRep_TypeOfResultingEdge.HLRBRep_RgNLine,
+    oc.HLRBRep_TypeOfResultingEdge.HLRBRep_OutLine]) {
+    for (const visible of [true, false]) {
+      const compound = toShape.CompoundOfEdges_1(type, visible, false)
+      reference[visible ? 'visible' : 'hidden'] += linearLength(compound)
+      if (!compound.IsNull()) compound.delete()
+    }
+  }
+
+  const rows = hlrRows(projectShapes([holed], [0, 0, 0], [0, 0, 1], [1, 0, 0], 0,
+    HLR_HIDDEN_PIECES | HLR_SMOOTH_PIECES | HLR_SEWN_PIECES | HLR_OUTLINE_PIECES))
+  const helper = {
+    visible: lengthOf(rows.filter(hlrVisible)),
+    hidden: lengthOf(rows.filter((row) => !hlrVisible(row))),
+  }
+  for (const side of ['visible', 'hidden']) {
+    assert.ok(reference[side] > 0, `the reference has ${side} lines`)
+    assert.ok(Math.abs(helper[side] - reference[side]) <= 1e-9 * reference[side],
+      `helper ${side} length ${helper[side]} is the stock compound's ${reference[side]}`)
+  }
+  toShape.delete()
+  algoHandle.delete()
+  projector.delete()
+  console.log(`hlr parity: helper ${helper.visible.toFixed(3)}/${helper.hidden.toFixed(3)} mm`
+    + ` equals HLRBRep_HLRToShape's ${reference.visible.toFixed(3)}/${reference.hidden.toFixed(3)}`
+    + ` (${rows.ms.toFixed(1)} ms)`)
+}
+
+// ─── end OversolvedHlr ───
+
+
 // ─── embind invokers ───
 
 // The link defers embind's per-member invoker construction to the first call
@@ -595,7 +959,7 @@ const manifest = JSON.parse(readFileSync(path.join(dist, 'manifest.json'), 'utf8
 assert.equal(manifest.files['bound.json'],
   createHash('sha256').update(readFileSync(path.join(dist, 'bound.json'))).digest('hex'),
   'bound.json is a manifest file with its sha256')
-for (const helper of ['OversolvedMesh', 'OversolvedFaceFacts', 'OversolvedStepCaf']) {
+for (const helper of ['OversolvedMesh', 'OversolvedFaceFacts', 'OversolvedStepCaf', 'OversolvedHlr']) {
   assert.equal(bound.classes[helper]?.source, 'manual', `${helper} is listed as a manual class`)
 }
 // A doctored copy naming a class the module lacks must be refused, so the

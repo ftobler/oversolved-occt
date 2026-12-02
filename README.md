@@ -58,11 +58,12 @@ are left out.
 `just smoke` runs a boolean, a fillet over two fused cylinders, a STEP round
 trip through the in-memory filesystem with the transfer map's per-face ids, a
 coloured STEP round trip through `OversolvedStepCaf`, the bulk readers against
-their per-call equivalents with a timing line for each way of reading a mesh, and
-a C++ exception crossing into JS. It also calls every registered member with no
-arguments: a member whose signature names an unbound type throws "unbound
-types" at that call, before any argument check, so the test fails by name
-instead of leaving the problem for the first caller.
+their per-call equivalents with a timing line for each way of reading a mesh,
+hidden line removal against the stock compounds and against the geometry each
+case is built from, and a C++ exception crossing into JS. It also calls every
+registered member with no arguments: a member whose signature names an unbound
+type throws "unbound types" at that call, before any argument check, so the test
+fails by name instead of leaving the problem for the first caller.
 
 ### Stack
 
@@ -237,6 +238,58 @@ the two.
 | 16    | cone semi angle    | `abs(SemiAngle())` |
 | 17    | torus minor radius | `MinorRadius()` |
 | 18-20 | cylinder dv axis   | `D1(u, v, p, du, dv)`, dv divided by `sqrt(x*x + y*y + z*z)`; NaN when that length is below 1e-12 |
+
+### OversolvedHlr
+
+Hidden line removal with a source identity per output piece, in
+[`bindings/oversolved_hlr.cpp`](bindings/oversolved_hlr.cpp).
+`HLRBRep_HLRToShape` rebuilds the 2D edges and drops which input edge or face
+each came from; one 3D edge yields several visible and hidden pieces, and a
+silhouette has no 3D edge at all, only the face that produced it.
+
+```js
+const shapes = new oc.TopTools_ListOfShape_1()
+shapes.Append_1(part)
+const r = oc.OversolvedHlr.Project(
+  shapes,
+  new oc.gp_Pnt_3(0, 0, 0),   // frame origin
+  new oc.gp_Dir_5(0, 0, 1),   // toViewer: the viewer sits on this side
+  new oc.gp_Dir_5(1, 0, 0),   // view x
+  0,                          // 0 exact, 1 polygonal
+  1 | 8,                      // flags: hidden pieces and outlines
+  0.1,                        // chord tolerance for sampled curves
+  0.5)                        // polygonal only: the BRepMesh angle
+```
+
+The frame is `gp_Ax2(origin, toViewer, xDir)`: view x is `xDir` and view y is
+`toViewer x xDir`, and every number is in that plane in model units.
+
+| column | meaning |
+|---|---|
+| `segClass` | bits: 1 visible, 2 sharp, 4 smooth (G1), 8 sewn (G2), 16 outline |
+| `segShape` | ordinal of the input shape in the list |
+| `segSourceKind` | 0 edge, 1 face (an outline) |
+| `segSource` | 0-based index in `TopExp::MapShapes(shape, EDGE)` or `FACE` |
+| `segCurve` | 0 line, 1 circle, 2 ellipse, 3 polyline |
+| `segParamStart` | offset of the row in `params`, one entry per row plus a final one |
+
+Per `segCurve`, `params` holds: line `x0, y0, x1, y1`; circle `cx, cy, r, a0,
+a1`; ellipse `cx, cy, a, b, rot, t0, t1` with `P(t) = c + a cos t (cos rot, sin
+rot) + b sin t (-sin rot, cos rot)`; polyline `n, x0, y0, ...`. Angles are
+counter-clockwise radians in view coordinates. `ms` is the call's wall time.
+
+Flags select what besides the sharp edges is emitted: bit 0 hidden pieces, bit
+1 smooth, bit 2 sewn, bit 3 outlines. A source index is the consumer's own
+canonical order, never HLR iteration order: an untouched edge, or a piece the
+outliner split off one, names the edge; a silhouette names its face; and a
+piece that maps to neither throws instead of disappearing.
+
+The exact route re-walks the `HLRBRep_Data` the stock compounds read; the
+polygonal route uses `HLRBRep_PolyAlgo` (meshing a shape that has no
+triangulation) and joins consecutive segments of one source into a polyline.
+`just smoke` holds both routes to measured counts and lengths, the two routes
+to each other, and the exact one to `HLRBRep_HLRToShape`'s compounds, whose
+classes are bound for that check.
 
 ### OversolvedStepCaf
 

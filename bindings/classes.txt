@@ -136,6 +136,16 @@ Transfer_TransientProcess
 XSControl_TransferReader
 XSControl_WorkSession
 
+# ─── hidden line removal (drawings) ───
+# OversolvedHlr (bindings/oversolved_hlr.cpp) is the API the kernel calls. The
+# rest is the reference route: the consumer's real test pins the helper against
+# the stock compounds, which carry no source identity.
+HLRAlgo_Projector
+HLRBRep_Algo
+HLRBRep_HLRToShape
+HLRBRep_PolyAlgo
+HLRBRep_PolyHLRToShape
+
 # ─── enums ───
 BRepBuilderAPI_TransitionMode
 BRepOffset_Mode
@@ -147,6 +157,7 @@ GeomAbs_CurveType
 GeomAbs_JoinType
 GeomAbs_Shape
 GeomAbs_SurfaceType
+HLRBRep_TypeOfResultingEdge
 IFSelect_ReturnStatus
 STEPControl_StepModelType
 TopAbs_Orientation
