@@ -118,14 +118,27 @@ bindings:
 # after the glue patch (it instantiates the final occt.js) and before the
 # manifest, which hashes it like every other release file.
 
+# OversolvedDefeaturing's algorithm is a renamed copy of BOPAlgo_RemoveFeatures
+# with a settable adjacent-face extension, generated here from the pinned source
+# (derive_remove_features.py) and never committed. The script pins the two
+# upstream files by sha256, so a re-pin that changes them fails the link until
+# the derivation is reviewed. The copy is compiled with the occt flags, not the
+# bindings', because it is OCCT code (OCC_CATCH_SIGNALS must not be setjmp), and
+# with the -DNDEBUG CMake's Release build gives every OCCT file.
+
 # Compile the bindings and link them with the OCCT libraries into tmp/dist.
-# -I bindings makes manual.h visible to the generated file.
+# -I bindings makes manual.h visible to the generated file; -I tmp/build/derived
+# makes the derived header visible to oversolved_defeature.cpp.
 link:
     rm -rf {{dist}}
     mkdir -p {{dist}}
-    {{em}} em++ {{cxxflags}} -std=c++17 -I{{occt_inc}} -I{{root}}/bindings \
+    python3 scripts/derive_remove_features.py {{occt_src}} tmp/build/derived
+    {{em}} em++ {{occt_cxxflags}} -DNDEBUG -std=c++17 -I{{occt_inc}} -c \
+        tmp/build/derived/oversolved_remove_features.cpp -o tmp/build/derived/oversolved_remove_features.o
+    {{em}} em++ {{cxxflags}} -std=c++17 -I{{occt_inc}} -I{{root}}/bindings -I{{root}}/tmp/build/derived \
         tmp/build/bindings.cpp bindings/manual.cpp bindings/oversolved_mesh.cpp \
         bindings/oversolved_caf.cpp bindings/oversolved_hlr.cpp \
+        bindings/oversolved_defeature.cpp tmp/build/derived/oversolved_remove_features.o \
         -Wl,--start-group {{occt_install}}/lib/*.a -Wl,--end-group \
         -lembind \
         -sSTACK_SIZE=5MB \

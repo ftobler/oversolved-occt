@@ -910,6 +910,77 @@ function linearLength(shape) {
 // ─── end OversolvedHlr ───
 
 
+// ─── OversolvedDefeaturing (bindings/oversolved_defeature.cpp) ───
+
+// The derived algorithm must be BRepAlgoAPI_Defeaturing at scale 1, and a
+// shorter extension must heal a narrow feature to the same solid. The part is a
+// 1 x 1 mm slot running the full 80 mm length of a 80 x 40 x 10 block: its two
+// walls and floor are one feature whose bounding box diagonal is about 80 mm,
+// while the top halves only have to grow 0.5 mm each to close it.
+{
+  const faces = (shape) => {
+    const out = []
+    const walk = new oc.TopExp_Explorer_2(shape, oc.TopAbs_ShapeEnum.TopAbs_FACE, oc.TopAbs_ShapeEnum.TopAbs_SHAPE)
+    for (; walk.More(); walk.Next()) out.push(oc.TopoDS.Face_1(walk.Current()))
+    return out
+  }
+  const block = new oc.BRepPrimAPI_MakeBox_2(80, 40, 10)
+  const slotTool = new oc.BRepPrimAPI_MakeBox_3(new oc.gp_Pnt_3(-1, 19.5, 9), 82, 1, 2)
+  const slotted = new oc.BRepAlgoAPI_Cut_3(block.Shape(), slotTool.Shape(), progress).Shape()
+  // The slot's faces: the floor at z = 9 and the two walls at y = 19.5, 20.5.
+  const slot = faces(slotted).filter((face) => {
+    const props = new oc.GProp_GProps_1()
+    oc.BRepGProp.SurfaceProperties_1(face, props, false, false)
+    const c = props.CentreOfMass()
+    props.delete()
+    return Math.abs(c.Z() - 9) < 1e-9 || Math.abs(c.Y() - 19.5) < 1e-9 || Math.abs(c.Y() - 20.5) < 1e-9
+  })
+  assert.equal(slot.length, 3, 'the slot has a floor and two walls')
+
+  const run = (make, scale) => {
+    const maker = make()
+    maker.SetShape(slotted)
+    for (const face of slot) maker.AddFaceToRemove(face)
+    maker.SetToFillHistory(true)
+    if (scale !== null) maker.SetExtensionScale(scale)
+    const started = performance.now()
+    maker.Build(progress)
+    const ms = performance.now() - started
+    const deleted = faces(slotted).filter((face) => maker.IsDeleted(face)).length
+    const result = maker.IsDone() ? maker.Shape() : null
+    return { done: maker.IsDone(), removed: slot.every((face) => maker.IsDeleted(face)), deleted, ms,
+      volume: result ? volume(result) : NaN, faces: result ? faces(result).length : 0 }
+  }
+  const upstream = run(() => new oc.BRepAlgoAPI_Defeaturing(), null)
+  const same = run(() => new oc.OversolvedDefeaturing(), null)
+  const short = run(() => new oc.OversolvedDefeaturing(), 1 / 16)
+  assert.ok(upstream.done && upstream.removed, 'BRepAlgoAPI_Defeaturing removes the slot')
+  assert.ok(Math.abs(upstream.volume - 80 * 40 * 10) < 1e-6, `the slot fills back to the block (${upstream.volume})`)
+  assert.equal(new oc.OversolvedDefeaturing().ExtensionScale(), 1, 'the default scale is upstream')
+  for (const [label, r] of [['scale 1', same], ['scale 1/16', short]]) {
+    assert.ok(r.done && r.removed, `OversolvedDefeaturing at ${label} removes the slot`)
+    assert.ok(Math.abs(r.volume - upstream.volume) < 1e-6, `${label} volume ${r.volume} equals upstream ${upstream.volume}`)
+    assert.equal(r.faces, upstream.faces, `${label} face count equals upstream`)
+  }
+  // The scale is the only difference at 1: the history must match upstream.
+  assert.equal(same.deleted, upstream.deleted, 'scale 1 deletes what upstream deletes')
+  // The short extension cannot overreach: only the picked faces die.
+  assert.equal(short.deleted, slot.length, 'scale 1/16 deletes exactly the picked faces')
+  // A scale far below the gap cannot close it: done, but the faces survive,
+  // the same silent refusal upstream gives an impossible removal.
+  const tiny = run(() => new oc.OversolvedDefeaturing(), 1e-5)
+  assert.ok(!tiny.removed, 'an extension far shorter than the gap does not remove the slot')
+  for (const bad of [0, -1, NaN, Infinity]) {
+    assert.throws(() => new oc.OversolvedDefeaturing().SetExtensionScale(bad), `scale ${bad} is refused`)
+  }
+  console.log(`defeaturing: scale 1 equals BRepAlgoAPI_Defeaturing (${upstream.ms.toFixed(0)} / ${same.ms.toFixed(0)} ms,`
+    + ` ${upstream.deleted} deleted); scale 1/16 heals the same solid in ${short.ms.toFixed(0)} ms deleting ${short.deleted};`
+    + ' 1e-5 refuses; bad scales throw')
+}
+
+// ─── end OversolvedDefeaturing ───
+
+
 // ─── embind invokers ───
 
 // The link defers embind's per-member invoker construction to the first call

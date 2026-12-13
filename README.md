@@ -60,7 +60,8 @@ trip through the in-memory filesystem with the transfer map's per-face ids, a
 coloured STEP round trip through `OversolvedStepCaf`, the bulk readers against
 their per-call equivalents with a timing line for each way of reading a mesh,
 hidden line removal against the stock compounds and against the geometry each
-case is built from, and a C++ exception crossing into JS. It also calls every
+case is built from, `OversolvedDefeaturing` against `BRepAlgoAPI_Defeaturing`,
+and a C++ exception crossing into JS. It also calls every
 registered member with no arguments: a member whose signature names an unbound
 type throws "unbound types" at that call, before any argument check, so the test
 fails by name instead of leaving the problem for the first caller.
@@ -331,6 +332,48 @@ instance's, the assembly's.
 (else of the nearest named owner), as OCCT decodes it, in UTF-8, or `""`.
 `OversolvedStepCaf.WriteColoredForTest` exists for `just smoke` and is not part
 of the API.
+
+### OversolvedDefeaturing
+
+`BRepAlgoAPI_Defeaturing` with a settable extension of the faces adjacent to
+each removed feature, in
+[`bindings/oversolved_defeature.cpp`](bindings/oversolved_defeature.cpp). It has
+the same members as `BRepAlgoAPI_Defeaturing` plus one setter:
+
+```js
+const d = new oc.OversolvedDefeaturing()
+d.SetShape(shape)
+d.AddFaceToRemove(face)
+d.SetToFillHistory(true)
+d.SetExtensionScale(1 / 16)   // adjacent faces grow by scale x the feature's bbox diagonal
+d.Build(new oc.Message_ProgressRange_1())
+```
+
+Upstream extends every adjacent face by the diagonal of the feature's bounding
+box. That is far more than a long, narrow feature needs. Take a 1 mm ledge ring
+around an 82 x 58 mm part: the extension is 100 mm to close a 1 mm gap. Every
+later intersection then runs on the oversized surfaces, and on a chamfered
+part that took 15 s at scale 1 and 0.6 s at 1/16, with the same solid. The
+oversized walls also cut faces far from the feature, and the final unify merges
+them back without a `Modified` link, so upstream's history reports untouched
+faces as deleted. The shorter extension reports exactly the removed faces.
+
+Scale 1 is the default and is the upstream algorithm (`just smoke` compares the
+two, history included). A scale too small to close the gap fails the way
+upstream fails an impossible removal: `IsDone()` is true and the face is not
+`IsDeleted`. So a caller can try short scales first and fall back to 1. A
+scale that is not positive and finite throws.
+
+The algorithm is `OversolvedRemoveFeatures`, a renamed copy of
+`BOPAlgo_RemoveFeatures` in namespace `oversolved_rf`.
+[`scripts/derive_remove_features.py`](scripts/derive_remove_features.py)
+generates it at link time from the pinned archive into `tmp/build/derived/`;
+the repo holds no copy. The script lists every edit it makes: the setter, the
+field that carries the scale into the per-feature step, the one changed line
+(`anExtLength = scale * diagonal`), and the rename. It pins the two upstream
+files by sha256, so a re-pin that changes them fails the link until the
+derivation is reviewed against the new source. `BOPAlgo_RemoveFeatures` and
+`BRepAlgoAPI_Defeaturing` stay in the library unchanged.
 
 ## Release
 

@@ -13,6 +13,8 @@ says how to work on it.
 - `bindings/skip.txt` - optional; members to drop, by JS name, each with a `# reason`
 - `bindings/oversolved_mesh.cpp` - Oversolved's bulk mesh and face facts readers, free-standing classes with their own binding block
 - `bindings/oversolved_hlr.cpp` - Oversolved's hidden line removal helper: the source edge or face that `HLRBRep_HLRToShape` drops
+- `bindings/oversolved_defeature.cpp` - `OversolvedDefeaturing`, `BRepAlgoAPI_Defeaturing` with a settable adjacent-face extension, over the derived algorithm
+- `scripts/derive_remove_features.py` - generates `OversolvedRemoveFeatures`, a renamed copy of `BOPAlgo_RemoveFeatures` with the extension scale, from the pinned source into `tmp/build/derived/` at link time
 - `scripts/pin.py` - fetch and verify the pinned source, or re-pin
 - `scripts/bindgen.py` - classes.txt + clang JSON AST -> embind source
 - `scripts/bound.mjs` - write and check `bound.json`, what the module binds (the consumer's contract)
@@ -33,6 +35,14 @@ version) rebuilds OCCT, in CI too: its cache key covers exactly those inputs.
 - The upstream release's source archive is the only OCCT input. Never vendor,
   patch or edit OCCT source; steer the build with CMake options and compiler
   flags in the justfile, with a comment saying why.
+- One exception, for a behaviour no binding can reach (a constant inside a
+  file-private class): a derived class. A script generates it at link time
+  from the pinned archive into `tmp/` (never committed), renamed and wrapped in
+  its own namespace so the upstream class stays in the library byte for byte.
+  It pins each upstream file it reads by sha256 and applies anchored edits that
+  must each match once, so a re-pin fails the link until the derivation is
+  reviewed. Every edit is listed with its reason in the script. Today that is
+  `derive_remove_features.py` alone; a new one needs the user's approval.
 - Every pin is exact: the OCCT archive by the sha256 of its tar and its commit,
   emsdk by version (checked against `emcc --version`). A pin changes only by
   `just repin` or an edit to `emsdk_version`, never as a side effect.
